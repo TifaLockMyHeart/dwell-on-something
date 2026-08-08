@@ -3368,12 +3368,22 @@ async function stopGu() {
   setBusy(false);
 }
 
-function send() {
+async function send() {
   if (guBusy && !((box.value || '').trim() || attachments.length)) return stopGu();
   const text = box.value.trim();
   if (!text && !attachments.length) return;
   const wasBusy = guBusy;
-  if (wasBusy) { try { fetch('api/stop', { method: 'POST' }); } catch (e) {} }
+  if (wasBusy) {
+    // 必须等旧 generation 确认失效后再创建新的；否则迟到的 stop 会删掉
+    // 新 send 刚写入的 active_generation，导致新回复也被误停。
+    try {
+      const stopped = await fetch('api/stop', { method: 'POST' });
+      if (!stopped.ok) throw new Error('HTTP ' + stopped.status);
+    } catch (e) {
+      note('（上一条没停下来，先没有发送新消息）', 'err');
+      return;
+    }
+  }
   box.value = '';
   box.style.height = 'auto';
   setBusy(true);
