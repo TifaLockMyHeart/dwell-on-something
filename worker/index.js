@@ -23,16 +23,17 @@ async function api(request, env, ctx, url) {
   try {
     if (path === 'messages' && request.method === 'GET') return getMessages(env, url);
     if (path === 'poll' && request.method === 'GET') return poll(env, url);
-    if (path === 'send' && request.method === 'POST') return send(request, env, ctx);
+    if (path === 'send' && request.method === 'POST') return send(request, env);
     if (path === 'stop' && request.method === 'POST') {
-      await env.DB.prepare("INSERT INTO app_state(key,value) VALUES('stop','1') ON CONFLICT(key) DO UPDATE SET value='1'").run();
+      await env.DB.prepare("DELETE FROM app_state WHERE key='active_generation'").run();
       return json({ ok: true });
     }
     if (path === 'newchat' && request.method === 'POST') return newChat(request, env);
     if (path === 'chats' && request.method === 'GET') return chats(env, url);
     if (path === 'chats' && request.method === 'POST') return mutateChat(request, env);
-    if (path === 'model') return json({ name: env.MODEL || '未配置', effort: 'normal' });
-    if (path === 'context') return json({ used: 0, max: Number(env.CONTEXT_WINDOW) || 200000 });
+    if (path === 'model' && request.method === 'GET') return json({ model: env.MODEL || '', effort: 'normal', configurable: false });
+    if (path === 'model' && request.method === 'POST') return json({ error: 'model_is_deployment_configured', detail: '请通过 Cloudflare Variable MODEL 配置模型。' }, 405, { allow: 'GET' });
+    if (path === 'context') return json({ ok: false, why: '当前中转接口没有提供可靠的上下文 token 用量。' });
     if (path === 'usage') return json({ ok: true, items: [] });
     if (path === 'status') return json({ alive: true, since: now() });
     if (path === 'authmode') return json({ mode: 'worker', base: env.BASE_URL || '' });
@@ -84,7 +85,7 @@ async function emit(env, conversationId, payload) {
   await env.DB.prepare('INSERT INTO events(conversation_id,payload,created_at) VALUES(?,?,?)').bind(conversationId, JSON.stringify(payload), now()).run();
 }
 
-async function send(request, env, ctx) {
+async function send(request, env) {
   if (!env.API_KEY) return json({ error: 'API_KEY secret is not configured' }, 503);
   if (!env.MODEL) return json({ error: 'MODEL variable is not configured' }, 503);
   const body = await request.json();
@@ -100,17 +101,29 @@ async function send(request, env, ctx) {
       env.DB.prepare("DELETE FROM app_state WHERE key='new_chat_armed'")
     ]);
   }
+  const generationId = id();
   await env.DB.batch([
     env.DB.prepare('INSERT INTO messages(conversation_id,role,content,created_at) VALUES(?,?,?,?)').bind(conversation.id, 'user', text, now()),
     env.DB.prepare('UPDATE conversations SET updated_at=? WHERE id=?').bind(now(), conversation.id),
-    env.DB.prepare("INSERT INTO app_state(key,value) VALUES('stop','0') ON CONFLICT(key) DO UPDATE SET value='0'")
+    env.DB.prepare("INSERT INTO app_state(key,value) VALUES('active_generation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(generationId)
   ]);
   await emit(env, conversation.id, { type: 'echo', text });
-  ctx.waitUntil(streamCompletion(env, conversation.id));
-  return json({ ok: true }, 202);
+  // Keep /api/send's response stream open for the whole upstream generation. Unlike
+  // waitUntil, Worker request lifetime is then tied to the HTTP response and is not
+  // subject to the post-response grace period. Chat deltas still travel through D1/poll.
+  const encoder = new TextEncoder();
+  const bodyStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('accepted\n'));
+      streamCompletion(env, conversation.id, generationId, () => controller.enqueue(encoder.encode('.')))
+        .catch(error => console.error(error))
+        .finally(() => controller.close());
+    }
+  });
+  return new Response(bodyStream, { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
 }
 
-async function streamCompletion(env, conversationId) {
+async function streamCompletion(env, conversationId, generationId, heartbeat) {
   let complete = '';
   try {
     const history = await env.DB.prepare('SELECT role,content FROM messages WHERE conversation_id=? ORDER BY id').bind(conversationId).all();
@@ -121,10 +134,18 @@ async function streamCompletion(env, conversationId) {
     });
     if (!response.ok || !response.body) throw new Error(`upstream ${response.status}: ${(await response.text()).slice(0, 500)}`);
     const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
+    let pendingRead = reader.read();
     while (true) {
-      const stopped = await env.DB.prepare("SELECT value FROM app_state WHERE key='stop'").first('value');
-      if (stopped === '1') { await reader.cancel(); break; }
-      const { done, value } = await reader.read(); if (done) break;
+      const active = await env.DB.prepare("SELECT value FROM app_state WHERE key='active_generation'").first('value');
+      if (active !== generationId) { await reader.cancel(); break; }
+      const raced = await Promise.race([
+        pendingRead.then(result => ({ result })),
+        new Promise(resolve => setTimeout(() => resolve({ tick: true }), 500))
+      ]);
+      if (raced.tick) { heartbeat(); continue; }
+      const { done, value } = raced.result; if (done) break;
+      pendingRead = reader.read();
+      heartbeat();
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split(/\r?\n/); buffer = lines.pop() || '';
       for (const line of lines) {
@@ -144,6 +165,8 @@ async function streamCompletion(env, conversationId) {
     await emit(env, conversationId, { type: 'result', is_error: false });
   } catch (error) {
     await emit(env, conversationId, { type: 'result', is_error: true, result: String(error?.message || error) });
+  } finally {
+    await env.DB.prepare("DELETE FROM app_state WHERE key='active_generation' AND value=?").bind(generationId).run();
   }
 }
 

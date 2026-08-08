@@ -3385,7 +3385,15 @@ function send() {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
-  }).catch(() => { setBusy(false); note('（没送出去，再试一次）', 'err'); });
+  }).then(async r => {
+    if (!r.ok) {
+      let detail = '';
+      try { detail = (await r.json()).detail || ''; } catch {}
+      throw new Error(detail || ('HTTP ' + r.status));
+    }
+    // 主回复走 api/poll；这里仍要把保活响应读完，让 Worker 请求持续到生成结束。
+    await r.text();
+  }).catch(e => { setBusy(false); note('（没送出去：' + e.message + '）', 'err'); });
 }
 sendBtn.onclick = send;
 box.addEventListener('input', refreshSend);
@@ -6289,24 +6297,12 @@ function renderModelSheet() {
 async function pickModel(m) {
   if (curModel === m.id) { modelSheetEl.classList.remove('open'); return; }
   modelSheetEl.classList.remove('open');
-  note('（换成 ' + m.name + '，正在重开一轮）');
-  try {
-    await fetch('api/model', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: m.id })
-    });
-  } catch { note('（没换上，再试一次）', 'err'); }
+  note('（模型由部署时的 Cloudflare Variable MODEL 固定配置，这里不能切换）');
 }
 async function pickEffort(e) {
   if (curEffort === e.id) { modelView = 'main'; renderModelSheet(); return; }
   modelSheetEl.classList.remove('open');
-  note('（用力档调到 ' + e.name + '，正在重开一轮）');
-  try {
-    await fetch('api/model', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ effort: e.id })
-    });
-  } catch { note('（没调上，再试一次）', 'err'); }
+  note('（第一版不支持动态调整模型档位）');
 }
 
 (async () => {
