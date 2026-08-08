@@ -12,7 +12,7 @@
     {
       "binding": "DB",
       "database_name": "dwell-chat",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "database_id": "5ee7516f-a68a-458b-81f3-4c18947a2e8e",
       "migrations_dir": "migrations"
     }
   ],
