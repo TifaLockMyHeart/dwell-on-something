@@ -62,6 +62,32 @@
 
 **让那个 AI 像一个住在这里的人，而不是一个随叫随到的工具。**
 
+## 这个 fork：Cloudflare 私人聊天版
+
+`web/index.html` 仍沿用原 Dwell 单页界面；`worker/index.js` 增加了 Cloudflare
+Worker 后端，通过 OpenAI-compatible `POST /chat/completions` 代理文本流式聊天，
+会话和事件存进 D1。API Key 与访问密码不会下发到浏览器。
+
+### 部署
+
+1. 创建 D1：`npx wrangler d1 create dwell-chat`，把返回的 ID 写入
+   `wrangler.jsonc` 的 `database_id`（不要提交含私密账户信息的本地修改）。
+2. 执行 migration：
+   `npx wrangler d1 migrations apply dwell-chat --remote`。
+3. 配置 Secrets：
+   `npx wrangler secret put API_KEY`、`npx wrangler secret put ACCESS_PASSWORD`、
+   `npx wrangler secret put SESSION_SECRET`。`SESSION_SECRET` 应使用独立的高强度随机值。
+4. 配置 Variables：`BASE_URL` 默认是
+   `https://api2.68886868.xyz/v1`；必须另外配置 `MODEL`，例如通过 Cloudflare
+   Dashboard 添加 Worker variable。仓库故意没有猜测或写死 model ID。可选变量有
+   `SYSTEM_PROMPT` 与 `CONTEXT_WINDOW`。
+5. 部署：`npx wrangler deploy`。
+
+上游固定使用 OpenAI-compatible Chat Completions 的 SSE 流，不使用 Anthropic
+Messages 或 OpenAI Responses API。D1 是部署级共享存储，因此用电脑和手机登录同一
+地址会看到同一套窗口和历史。访问保护是单密码、30 天 HttpOnly 签名 Cookie，适合
+这个自用单用户范围；如果将来开放给别人，应改用 Cloudflare Access 或完整账户系统。
+
 所以文档里花在"什么时候不做"上的篇幅，和花在"怎么做"上的差不多。
 那不是凑字数——那是这套东西真正的部分。
 

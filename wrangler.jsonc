@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dwell-on-something",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-08-08",
+  "assets": {
+    "directory": "./web",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "dwell-chat",
+      "database_id": "5ee7516f-a68a-458b-81f3-4c18947a2e8e",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "BASE_URL": "https://api2.68886868.xyz/v1"
+  }
+}
