@@ -8,9 +8,6 @@
 <meta name="theme-color" content="#262624" media="(prefers-color-scheme: dark)">
 <title>Claude</title>
 
-<link rel="icon" href="icons/favicon-64.png" sizes="64x64" type="image/png">
-<link rel="icon" href="icons/favicon.ico" sizes="any">
-<link rel="apple-touch-icon" href="icons/icon-180.png">
 <link rel="manifest" href="manifest.json">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -1980,12 +1977,8 @@ html[data-theme="dark"] #newSession { background: #f5f4ef; color: #262624; }
 <input type="file" id="fFile" multiple hidden>
 
 <script>
-/* ─────────────────────────────────────────────────────────────
-   演示模式。这份界面原本每一块内容都来自后端；为了让它单独
-   打开也能看，下面把 fetch 拦下来喂一份写死的演示数据。
-   数据一律写死，不用 Math.random——随机数会让每次截图都不一样。
-   接自己的后端时把这一整块删掉即可，其余代码不用动。
-   ───────────────────────────────────────────────────────────── */
+/* 演示 fetch 已移除：所有 api/* 请求现在交给同源 Cloudflare Worker。 */
+/*
 (function () {
   const T = 1786000000;
   const said = [
@@ -2058,7 +2051,7 @@ html[data-theme="dark"] #newSession { background: #f5f4ef; color: #262624; }
     if (u.includes('api/')) return Promise.resolve(R({ ok: true }));
     return real.apply(this, arguments);
   };
-})();
+})(); */
 
 /* ============ 线条图标（feather 风格，stroke 跟文字颜色走） ============ */
 const S = (inner, extra) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"' + (extra || '') + '>' + inner + '</svg>';
@@ -6018,7 +6011,16 @@ async function loadChats() {
 
 async function switchChat(it) {
   if (it.current) { sheets.chats.classList.remove('open'); return; }
-  if (it.archived) { note('（这间收起来了——先从收纳里放出来才能进）'); return; }
+  if (it.archived) {
+    if (!confirm('把这一窗从收纳盒拿出来？')) return;
+    try {
+      await fetch('api/chats', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'archive', id: it.id, on: false })
+      });
+      it.archived = false;
+    } catch { note('（没拿出来，再试一次）', 'err'); return; }
+  }
   try {
     await fetch('api/chats', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -6484,6 +6486,7 @@ document.addEventListener('touchend', (e) => {
   });
 })();
 
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 box.focus();
 </script>
 </body>
