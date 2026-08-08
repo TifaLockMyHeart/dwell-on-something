@@ -8,9 +8,6 @@
 <meta name="theme-color" content="#262624" media="(prefers-color-scheme: dark)">
 <title>Claude</title>
 
-<link rel="icon" href="icons/favicon-64.png" sizes="64x64" type="image/png">
-<link rel="icon" href="icons/favicon.ico" sizes="any">
-<link rel="apple-touch-icon" href="icons/icon-180.png">
 <link rel="manifest" href="manifest.json">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -1980,12 +1977,8 @@ html[data-theme="dark"] #newSession { background: #f5f4ef; color: #262624; }
 <input type="file" id="fFile" multiple hidden>
 
 <script>
-/* ─────────────────────────────────────────────────────────────
-   演示模式。这份界面原本每一块内容都来自后端；为了让它单独
-   打开也能看，下面把 fetch 拦下来喂一份写死的演示数据。
-   数据一律写死，不用 Math.random——随机数会让每次截图都不一样。
-   接自己的后端时把这一整块删掉即可，其余代码不用动。
-   ───────────────────────────────────────────────────────────── */
+/* 演示 fetch 已移除：所有 api/* 请求现在交给同源 Cloudflare Worker。 */
+/*
 (function () {
   const T = 1786000000;
   const said = [
@@ -2058,7 +2051,7 @@ html[data-theme="dark"] #newSession { background: #f5f4ef; color: #262624; }
     if (u.includes('api/')) return Promise.resolve(R({ ok: true }));
     return real.apply(this, arguments);
   };
-})();
+})(); */
 
 /* ============ 线条图标（feather 风格，stroke 跟文字颜色走） ============ */
 const S = (inner, extra) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"' + (extra || '') + '>' + inner + '</svg>';
@@ -2998,6 +2991,8 @@ async function loadOlder() {
 
 /* ---------- 事件流 ---------- */
 let cursor = 0, polling = false;
+let activeGeneration = null;
+const ignoredGenerations = new Set();
 let armedFresh = false;        // 「新窗口」上膛了没——handle() 要用，所以在这儿先立着
 let uiVer = null;              // 网页那份文件的版本，换了就自己重载
 let pendingVer = null;
@@ -3061,7 +3056,11 @@ setInterval(calDayWatch, 120000);
 
 function handle(d) {
   lastEventAt = Date.now();
-  if (d.type === 'echo') { if (armedFresh) setArmed(false); addMe(d.text); petSet('thinking'); return; }
+  if (d.generation_id && ignoredGenerations.has(d.generation_id)) return;
+  if (d.type === 'echo') {
+    activeGeneration = d.generation_id || activeGeneration;
+    if (armedFresh) setArmed(false); addMe(d.text); petSet('thinking'); return;
+  }
   if (d.type === 'system' && d.subtype === 'newchat') { setArmed(false); log.innerHTML = ''; guEl = null; earliestSeq = null; olderBtn = null; note(d.text); return; }
   if (d.type === 'system' && d.subtype === 'switched') { setArmed(false); log.innerHTML = ''; guEl = null; earliestSeq = null; olderBtn = null; note(d.text); return; }
 
@@ -3128,6 +3127,7 @@ function handle(d) {
   }
 
   if (d.type === 'result') {
+    if (d.generation_id && activeGeneration && d.generation_id !== activeGeneration) return;
     guEl?.querySelector('.caret')?.remove();
     guEl = null; endThink(); closeGroup();
     fetch('api/messages?limit=16', { cache: 'no-store' }).then(r => r.json()).then(dd => {
@@ -3153,6 +3153,7 @@ function handle(d) {
       }
     }).catch(() => {});
     setBusy(false);
+    activeGeneration = null;
     petSet('happy', 4000);
     document.querySelectorAll('.gu').forEach(trimOrphanTail);   // 摘掉被打断的半个字
     renderAllRich();
@@ -3371,16 +3372,41 @@ function refreshSend() {
 }
 
 async function stopGu() {
-  try { await fetch('api/stop', { method: 'POST' }); } catch (e) {}
+  try {
+    const r = await fetch('api/stop', { method: 'POST' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    if (d.generation) ignoredGenerations.add(d.generation);
+  } catch (e) {}
+  activeGeneration = null;
+  guEl?.querySelector('.caret')?.remove();
+  guEl = null; endThink(); closeGroup();
   setBusy(false);
 }
 
-function send() {
+async function send() {
   if (guBusy && !((box.value || '').trim() || attachments.length)) return stopGu();
   const text = box.value.trim();
   if (!text && !attachments.length) return;
   const wasBusy = guBusy;
-  if (wasBusy) { try { fetch('api/stop', { method: 'POST' }); } catch (e) {} }
+  if (wasBusy) {
+    // 必须等旧 generation 确认失效后再创建新的；否则迟到的 stop 会删掉
+    // 新 send 刚写入的 active_generation，导致新回复也被误停。
+    try {
+      const stopped = await fetch('api/stop', { method: 'POST' });
+      if (!stopped.ok) throw new Error('HTTP ' + stopped.status);
+      const d = await stopped.json();
+      if (d.generation) ignoredGenerations.add(d.generation);
+      // 后端此时已确认旧 stream 完全退出；收起旧的流式画笔，避免新回复
+      // 继续写进被取消的半截气泡。partial 未入库，刷新后也不会出现在历史中。
+      guEl?.querySelector('.caret')?.remove();
+      guEl = null; endThink(); closeGroup();
+      activeGeneration = null;
+    } catch (e) {
+      note('（上一条没停下来，先没有发送新消息）', 'err');
+      return;
+    }
+  }
   box.value = '';
   box.style.height = 'auto';
   setBusy(true);
@@ -3392,7 +3418,15 @@ function send() {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
-  }).catch(() => { setBusy(false); note('（没送出去，再试一次）', 'err'); });
+  }).then(async r => {
+    if (!r.ok) {
+      let detail = '';
+      try { detail = (await r.json()).detail || ''; } catch {}
+      throw new Error(detail || ('HTTP ' + r.status));
+    }
+    // 主回复走 api/poll；这里仍要把保活响应读完，让 Worker 请求持续到生成结束。
+    await r.text();
+  }).catch(e => { setBusy(false); note('（没送出去：' + e.message + '）', 'err'); });
 }
 sendBtn.onclick = send;
 box.addEventListener('input', refreshSend);
@@ -6018,7 +6052,16 @@ async function loadChats() {
 
 async function switchChat(it) {
   if (it.current) { sheets.chats.classList.remove('open'); return; }
-  if (it.archived) { note('（这间收起来了——先从收纳里放出来才能进）'); return; }
+  if (it.archived) {
+    if (!confirm('把这一窗从收纳盒拿出来？')) return;
+    try {
+      await fetch('api/chats', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'archive', id: it.id, on: false })
+      });
+      it.archived = false;
+    } catch { note('（没拿出来，再试一次）', 'err'); return; }
+  }
   try {
     await fetch('api/chats', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -6287,24 +6330,12 @@ function renderModelSheet() {
 async function pickModel(m) {
   if (curModel === m.id) { modelSheetEl.classList.remove('open'); return; }
   modelSheetEl.classList.remove('open');
-  note('（换成 ' + m.name + '，正在重开一轮）');
-  try {
-    await fetch('api/model', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: m.id })
-    });
-  } catch { note('（没换上，再试一次）', 'err'); }
+  note('（模型由部署时的 Cloudflare Variable MODEL 固定配置，这里不能切换）');
 }
 async function pickEffort(e) {
   if (curEffort === e.id) { modelView = 'main'; renderModelSheet(); return; }
   modelSheetEl.classList.remove('open');
-  note('（用力档调到 ' + e.name + '，正在重开一轮）');
-  try {
-    await fetch('api/model', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ effort: e.id })
-    });
-  } catch { note('（没调上，再试一次）', 'err'); }
+  note('（第一版不支持动态调整模型档位）');
 }
 
 (async () => {
@@ -6484,6 +6515,7 @@ document.addEventListener('touchend', (e) => {
   });
 })();
 
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 box.focus();
 </script>
 </body>

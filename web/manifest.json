@@ -1,0 +1,10 @@
+{
+  "name": "Dwell · Claude",
+  "short_name": "Dwell",
+  "description": "A private Claude chat home.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#faf9f5",
+  "theme_color": "#faf9f5"
+}
