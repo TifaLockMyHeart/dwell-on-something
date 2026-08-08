@@ -24,10 +24,7 @@ async function api(request, env, ctx, url) {
     if (path === 'messages' && request.method === 'GET') return getMessages(env, url);
     if (path === 'poll' && request.method === 'GET') return poll(env, url);
     if (path === 'send' && request.method === 'POST') return send(request, env);
-    if (path === 'stop' && request.method === 'POST') {
-      await env.DB.prepare("DELETE FROM app_state WHERE key='active_generation'").run();
-      return json({ ok: true });
-    }
+    if (path === 'stop' && request.method === 'POST') return stopGeneration(env);
     if (path === 'newchat' && request.method === 'POST') return newChat(request, env);
     if (path === 'chats' && request.method === 'GET') return chats(env, url);
     if (path === 'chats' && request.method === 'POST') return mutateChat(request, env);
@@ -85,6 +82,27 @@ async function emit(env, conversationId, payload) {
   await env.DB.prepare('INSERT INTO events(conversation_id,payload,created_at) VALUES(?,?,?)').bind(conversationId, JSON.stringify(payload), now()).run();
 }
 
+const generationStateKey = generationId => `generation:${generationId}`;
+
+async function stopGeneration(env) {
+  const activeGeneration = await env.DB.prepare("SELECT value FROM app_state WHERE key='active_generation'").first('value');
+  // latest_generation also covers the narrow window where generation cleanup has
+  // finished but its terminal event is still queued for the browser's next poll.
+  const generationId = activeGeneration || await env.DB.prepare("SELECT value FROM app_state WHERE key='latest_generation'").first('value');
+  if (!generationId) return json({ ok: true, stopped: false });
+
+  // Conditional delete ensures this stop only cancels the generation it observed.
+  if (activeGeneration) await env.DB.prepare("DELETE FROM app_state WHERE key='active_generation' AND value=?").bind(generationId).run();
+
+  // This is a completion handshake, not a timing delay: streamCompletion writes
+  // "done" only after cancellation and all persistence/event decisions finish.
+  const stateKey = generationStateKey(generationId);
+  while (await env.DB.prepare('SELECT value FROM app_state WHERE key=?').bind(stateKey).first('value') !== 'done') {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  return json({ ok: true, stopped: Boolean(activeGeneration), generation: generationId });
+}
+
 async function send(request, env) {
   if (!env.API_KEY) return json({ error: 'API_KEY secret is not configured' }, 503);
   if (!env.MODEL) return json({ error: 'MODEL variable is not configured' }, 503);
@@ -105,9 +123,11 @@ async function send(request, env) {
   await env.DB.batch([
     env.DB.prepare('INSERT INTO messages(conversation_id,role,content,created_at) VALUES(?,?,?,?)').bind(conversation.id, 'user', text, now()),
     env.DB.prepare('UPDATE conversations SET updated_at=? WHERE id=?').bind(now(), conversation.id),
-    env.DB.prepare("INSERT INTO app_state(key,value) VALUES('active_generation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(generationId)
+    env.DB.prepare("INSERT INTO app_state(key,value) VALUES('active_generation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(generationId),
+    env.DB.prepare("INSERT INTO app_state(key,value) VALUES('latest_generation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(generationId),
+    env.DB.prepare("INSERT INTO app_state(key,value) VALUES(?,'running') ON CONFLICT(key) DO UPDATE SET value='running'").bind(generationStateKey(generationId))
   ]);
-  await emit(env, conversation.id, { type: 'echo', text });
+  await emit(env, conversation.id, { type: 'echo', text, generation_id: generationId });
   // Keep /api/send's response stream open for the whole upstream generation. Unlike
   // waitUntil, Worker request lifetime is then tied to the HTTP response and is not
   // subject to the post-response grace period. Chat deltas still travel through D1/poll.
@@ -125,6 +145,7 @@ async function send(request, env) {
 
 async function streamCompletion(env, conversationId, generationId, heartbeat) {
   let complete = '';
+  let cancelled = false;
   try {
     const history = await env.DB.prepare('SELECT role,content FROM messages WHERE conversation_id=? ORDER BY id').bind(conversationId).all();
     const base = String(env.BASE_URL || 'https://api2.68886868.xyz/v1').replace(/\/+$/, '');
@@ -137,7 +158,7 @@ async function streamCompletion(env, conversationId, generationId, heartbeat) {
     let pendingRead = reader.read();
     while (true) {
       const active = await env.DB.prepare("SELECT value FROM app_state WHERE key='active_generation'").first('value');
-      if (active !== generationId) { await reader.cancel(); break; }
+      if (active !== generationId) { cancelled = true; await reader.cancel(); break; }
       const raced = await Promise.race([
         pendingRead.then(result => ({ result })),
         new Promise(resolve => setTimeout(() => resolve({ tick: true }), 500))
@@ -154,19 +175,32 @@ async function streamCompletion(env, conversationId, generationId, heartbeat) {
         let chunk; try { chunk = JSON.parse(data); } catch { continue; }
         const delta = chunk.choices?.[0]?.delta?.content;
         const text = typeof delta === 'string' ? delta : Array.isArray(delta) ? delta.map(x => x.text || '').join('') : '';
-        if (text) { complete += text; await emit(env, conversationId, { type: 'stream_event', event: { delta: { type: 'text_delta', text } } }); }
+        if (text) { complete += text; await emit(env, conversationId, { type: 'stream_event', generation_id: generationId, event: { delta: { type: 'text_delta', text } } }); }
       }
     }
-    if (complete) await env.DB.batch([
-      env.DB.prepare('INSERT INTO messages(conversation_id,role,content,created_at) VALUES(?,?,?,?)').bind(conversationId, 'assistant', complete, now()),
-      env.DB.prepare('UPDATE conversations SET updated_at=? WHERE id=?').bind(now(), conversationId)
-    ]);
-    await emit(env, conversationId, { type: 'assistant', message: { content: [{ type: 'text', text: complete }] } });
-    await emit(env, conversationId, { type: 'result', is_error: false });
+    // Close the race where stop arrives after the last upstream chunk but before
+    // persistence. A cancelled partial is intentionally discarded in this version.
+    if (!cancelled) {
+      const active = await env.DB.prepare("SELECT value FROM app_state WHERE key='active_generation'").first('value');
+      cancelled = active !== generationId;
+    }
+    if (!cancelled) {
+      if (complete) await env.DB.batch([
+        env.DB.prepare('INSERT INTO messages(conversation_id,role,content,created_at) VALUES(?,?,?,?)').bind(conversationId, 'assistant', complete, now()),
+        env.DB.prepare('UPDATE conversations SET updated_at=? WHERE id=?').bind(now(), conversationId)
+      ]);
+      await emit(env, conversationId, { type: 'assistant', generation_id: generationId, message: { content: [{ type: 'text', text: complete }] } });
+      await emit(env, conversationId, { type: 'result', generation_id: generationId, is_error: false });
+    }
   } catch (error) {
-    await emit(env, conversationId, { type: 'result', is_error: true, result: String(error?.message || error) });
+    const active = await env.DB.prepare("SELECT value FROM app_state WHERE key='active_generation'").first('value');
+    cancelled = active !== generationId;
+    if (!cancelled) await emit(env, conversationId, { type: 'result', generation_id: generationId, is_error: true, result: String(error?.message || error) });
   } finally {
-    await env.DB.prepare("DELETE FROM app_state WHERE key='active_generation' AND value=?").bind(generationId).run();
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM app_state WHERE key='active_generation' AND value=?").bind(generationId),
+      env.DB.prepare("UPDATE app_state SET value='done' WHERE key=?").bind(generationStateKey(generationId))
+    ]);
   }
 }
 
